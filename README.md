@@ -43,6 +43,10 @@ the same name, the second one gets `<download folder>__<model>` as its folder na
   `./setup.sh`.
 - Python 3.8 or newer. Running it with Strata's own `.venv/bin/python` is recommended.
 - Qwen3.8-Flash-Next GGUF files: the original, Swift 1.5, the Coder, Unsloth's quants, or fine-tunes of them.
+- Qwen4-35B-A3B GGUF files also work with a Strata installation that includes the Qwen4 preparation tools and the
+  `strata-q4-lite` engine component. Conversion writes a separate trunk GGUF under the model's artifacts folder.
+  Allow disk space for roughly another copy of the first shard. With `--build-mtp`, the script builds the Qwen4
+  draft layer from the first shard's embedded MTP block.
 
 ## Usage
 

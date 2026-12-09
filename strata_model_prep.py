@@ -16,6 +16,7 @@ engine accept.
 
 import argparse
 import hashlib
+import importlib
 import importlib.util
 import json
 import math
@@ -26,6 +27,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -83,6 +85,8 @@ OLD_DRAFT_VOCABS = {"369151522226a5edaa5f12cfd1e2ae7db8f4fbdbd222f3dcf327dced959
 PLE_TENSOR = "per_layer_token_embd.weight"
 SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 PACK_SOURCE_FILE = "model-config-source.json"   # written by this script: which GGUF a pack was built from
+QWEN4_FAMILY = "qwen4-35b-a3b"
+QWEN4_MTP_FILES = ("dense.bin", "dense.txt", "experts.bin", "experts.txt")
 
 
 class TermColor:
@@ -497,6 +501,7 @@ class ModelInfo:
         self.total_size_bytes: int = 0
         self.ple_bytes: int = 0
         self.num_layers: int = 0
+        self.mtp_layers: int = 0
         self.hidden_size: int = 0
         self.num_heads: int = 0
         self.num_kv_heads: int = 0
@@ -781,6 +786,9 @@ def detect_family(info: ModelInfo) -> str:
     """setup.py FAMILIES for a GGUF: nvfp4 (ready pack), swift, coder (256 experts), unsloth (UD- quants), qwen."""
     if info.ready:
         return "nvfp4"
+    if (info.architecture == "qwen4exp" and info.num_layers - info.mtp_layers == 40
+            and info.hidden_size == 2048 and info.num_experts == 256):
+        return QWEN4_FAMILY
     name = info.native_shard.name if info.native_shard else info.source_path.name
     if "swift" in name.lower():
         return "swift"
@@ -940,6 +948,9 @@ class ModelAnalyzer:
         for d in dirs:
             if d.is_dir():
                 found += sorted(f for f in d.glob("*.gguf") if "mmproj" in f.name.lower())
+        if info.family == QWEN4_FAMILY:
+            return next((f for f in found if QWEN4_FAMILY in f.name.lower() or
+                         (f.parent == info.native_shard.parent and f.name.lower() == "mmproj-bf16.gguf")), None)
         if not found:
             return None
         want = "swift" if info.family == "swift" else None
@@ -961,6 +972,7 @@ class ModelAnalyzer:
 
             prefix = f"{arch}."
             info.num_layers = int(meta.get(f"{prefix}block_count", 48))
+            info.mtp_layers = int(meta.get(f"{prefix}nextn_predict_layers", 0) or 0)
             info.hidden_size = int(meta.get(f"{prefix}embedding_length", 4096))
             info.num_heads = int(meta.get(f"{prefix}attention.head_count", 32) or 32) \
                 if not isinstance(meta.get(f"{prefix}attention.head_count"), (str, list)) else 32
@@ -1117,6 +1129,20 @@ def _load_strata_settings() -> Dict[str, Any]:
 
 class StrataEnvironment:
     """Locates the Strata repository, Python virtual environment, and official tools."""
+
+    @staticmethod
+    def control_module(root: Path, name: str) -> Any:
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        return importlib.import_module(f"strata_control.{name}")
+
+    @classmethod
+    def config_engine_path(cls, root: Path, cfg: Dict[str, Any]) -> Path:
+        exe = cfg["exe"]
+        if exe.startswith("component:"):
+            component = cls.control_module(root, "engine_component")
+            exe = component.expand(exe, cfg, full=False)
+        return Path(cfg.get("cwd") or ".") / exe
 
     @staticmethod
     def _is_root(p: Path) -> bool:
@@ -1510,6 +1536,7 @@ class ModelArtifacts:
         self.mtp = self.base / "mtp"
         self.rt = self.mtp / "rt"
         self.record = self.base / PACK_SOURCE_FILE
+        self.trunk = self.base / "trunk40.gguf"
 
     def create(self) -> None:
         for d in (self.packs, self.rt):
@@ -1537,6 +1564,9 @@ class ModelArtifacts:
                "sizes": [s.stat().st_size for s in model_info.gguf_shards if s.exists()],
                "family": model_info.family,
                "written": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if model_info.family == QWEN4_FAMILY:
+            rec["shard_mtimes_ns"] = [s.stat().st_mtime_ns for s in model_info.gguf_shards]
+            rec["trunk"] = str(self.trunk)
         text = json.dumps(rec, indent=2) + "\n"
         for f in (self.record, self.packs / PACK_SOURCE_FILE):
             try:
@@ -1544,6 +1574,15 @@ class ModelArtifacts:
                 f.write_text(text, encoding="utf-8")
             except OSError:
                 pass
+
+    def qwen4_pack_current(self, info: ModelInfo) -> bool:
+        if not self.trunk.is_file() or not pack_complete(self.packs):
+            return False
+        rec = read_pack_source(self.packs) or {}
+        return (pack_matches(self.packs, info.native_shard)[0]
+                and rec.get("sizes") == [s.stat().st_size for s in info.gguf_shards]
+                and rec.get("shard_mtimes_ns") == [s.stat().st_mtime_ns for s in info.gguf_shards]
+                and read_pack_header(self.packs)[0] == self.trunk.name)
 
     @staticmethod
     def root_for(data_dir: Optional[Path], artifacts_dir: Optional[Union[Path, str]] = None) -> Optional[Path]:
@@ -1711,7 +1750,8 @@ class ArtifactGenerator:
                 return False, None
             print(f"  copied {n} file(s), {size / 1024 ** 3:.2f} GiB")
             m.write_record(model_info)
-        elif pack_complete(m.packs) and pack_matches(m.packs, model_info.native_shard)[0] and not overwrite and \
+        elif (m.qwen4_pack_current(model_info) if model_info.family == QWEN4_FAMILY else
+              pack_complete(m.packs) and pack_matches(m.packs, model_info.native_shard)[0]) and not overwrite and \
                 (not experts_bin or (m.packs / "experts.bin").exists()):
             print(color_text(f"\nThe pack in {m.packs} is already complete for this model: kept as it is "
                              "(--overwrite rebuilds it).", TermColor.GREEN))
@@ -1719,7 +1759,14 @@ class ArtifactGenerator:
             if not cls._pack(model_info, m, compat_bf16, experts_bin, strata_path):
                 return False, None
 
-        if strata_path:
+        if model_info.family == QWEN4_FAMILY:
+            if build_mtp:
+                runtime = cls.qwen4_mtp(model_info, m, strata_path, build=True)
+                if runtime is None:
+                    return False, None
+                if strata_path:
+                    cls.refresh_draft_vocab(runtime, strata_path, draft_vocab or "cjk")
+        elif strata_path:
             cls.ensure_model_mtp(m, data_dir_path, strata_path, build_mtp, draft_vocab, auto_confirm)
 
         # The processed model files' finish marks, as setup.py writes them: <file>.gguf.done
@@ -1744,10 +1791,30 @@ class ArtifactGenerator:
             return False
         print(f"Python interpreter: {strata_py}")
 
+        pack_source = model_info.native_shard
+        is_qwen4 = model_info.family == QWEN4_FAMILY
+        if is_qwen4:
+            split_tool = StrataEnvironment.find_tool("qwen4_split_gguf.py", strata_path)
+            if split_tool is None:
+                print("Error: this Strata installation is missing tools/qwen4_split_gguf.py.")
+                return False
+            with tempfile.TemporaryDirectory(dir=m.base) as work:
+                trunk = Path(work) / m.trunk.name
+                rc, _ = run_streamed([strata_py, str(split_tool), "--gguf", str(pack_source),
+                                      "--out", str(trunk)], env)
+                if rc != 0 or not trunk.is_file():
+                    print("Error: Qwen4 trunk preparation failed.")
+                    return False
+                # Invalidate the previous pack before changing the GGUF its offsets refer to.
+                if (pack_dir / "native_experts.txt").exists():
+                    (pack_dir / "native_experts.txt").unlink()
+                os.replace(trunk, m.trunk)
+            pack_source = m.trunk
+
         # --compat-bf16: setup.py passes it for Unsloth's files only (FAMILIES["unsloth"]["pack_args"]); in auto mode
         # a file iq_pack.py refuses without it ("... use --compat-bf16") is packed again with it
-        use_compat = compat_bf16 == "on" or (compat_bf16 == "auto" and model_info.family == "unsloth")
-        cmd = [strata_py, str(iq_pack_tool), "--gguf", str(model_info.native_shard), "--out", str(pack_dir)]
+        use_compat = compat_bf16 == "on" or (compat_bf16 == "auto" and (is_qwen4 or model_info.family == "unsloth"))
+        cmd = [strata_py, str(iq_pack_tool), "--gguf", str(pack_source), "--out", str(pack_dir)]
         rc, out = run_streamed(cmd + (["--compat-bf16"] if use_compat else []), env)
         if rc != 0 and not use_compat and compat_bf16 == "auto" and "--compat-bf16" in out:
             print(color_text("\n[i] iq_pack.py asks for --compat-bf16 for this file: packing again with it.",
@@ -1759,7 +1826,7 @@ class ArtifactGenerator:
             return False
 
         # The low-RAM mode's experts.bin: a second run, as setup.py does
-        if experts_bin and not (pack_dir / "experts.bin").exists():
+        if experts_bin and (is_qwen4 or not (pack_dir / "experts.bin").exists()):
             print(color_text("\nWriting experts.bin for the low-RAM mode (one time, the size of the experts) ...",
                              TermColor.CYAN))
             rc, _ = run_streamed(cmd + (["--compat-bf16"] if use_compat else []) + ["--experts-bin"], env)
@@ -1776,8 +1843,8 @@ class ArtifactGenerator:
             print(color_text(f"Critical warning: Missing required pack files: {missing}", TermColor.RED))
             return False
         header_name, _ = read_pack_header(pack_dir)
-        if header_name != model_info.native_shard.name:
-            print(color_text(f"Error: native_experts.txt names '{header_name}', not {model_info.native_shard.name}.",
+        if header_name != pack_source.name:
+            print(color_text(f"Error: native_experts.txt names '{header_name}', not {pack_source.name}.",
                              TermColor.RED))
             return False
         print(color_text(f" - native_experts.txt: built from {header_name} [OK]", TermColor.GREEN))
@@ -1797,6 +1864,40 @@ class ArtifactGenerator:
                 sub_count = len(list(item.iterdir()))
                 print(f"  - {item.name + '/':<25} ({sub_count} files)")
         return True
+
+    @classmethod
+    def qwen4_mtp(cls, info: ModelInfo, m: ModelArtifacts, root: Optional[Path], build: bool) -> Optional[Path]:
+        source = info.native_shard
+        stat = source.stat()
+        identity = f"{source.resolve()}\n{stat.st_size}\n{stat.st_mtime_ns}\n"
+        stamp = m.rt / "qwen4-source.txt"
+        if all((m.rt / name).is_file() for name in QWEN4_MTP_FILES) and stamp.is_file() \
+                and stamp.read_text(encoding="utf-8") == identity:
+            return m.rt
+        if not build:
+            return None
+        tensors = gguf_tensors(source, root) or {}
+        if info.mtp_layers != 1 or not any(n.startswith("blk.40.") for n in tensors):
+            print("Error: the first Qwen4 shard has no embedded MTP block to build.")
+            return None
+        tool = StrataEnvironment.find_tool("qwen4_mtp_rt.py", root)
+        if tool is None:
+            print("Error: this Strata installation is missing tools/qwen4_mtp_rt.py.")
+            return None
+        with tempfile.TemporaryDirectory(dir=m.mtp) as work:
+            out = Path(work)
+            rc, _ = run_streamed([StrataEnvironment.find_strata_python(root), str(tool), "--gguf",
+                                  str(source), "--out", str(out), "--experts", "native"],
+                                 StrataEnvironment.tool_env(root))
+            if rc != 0 or not all((out / name).is_file() for name in QWEN4_MTP_FILES):
+                print("Error: Qwen4 MTP preparation failed.")
+                return None
+            if stamp.exists():
+                stamp.unlink()
+            for name in QWEN4_MTP_FILES:
+                os.replace(out / name, m.rt / name)
+            stamp.write_text(identity, encoding="utf-8")
+        return m.rt
 
     @classmethod
     def find_mtp_source(cls, m: ModelArtifacts, data_dir: Optional[Path], strata_root: Path) -> Optional[Path]:
@@ -2097,85 +2198,96 @@ class ConfigurationGenerator:
         if own and not same_file(own, model_info.native_shard):
             print(color_text(f"Error: {m.base} belongs to {own}; choose another --artifacts-name.", TermColor.RED))
             return False, None
-        mtp_rt_path = ArtifactGenerator.ensure_model_mtp(m, data_dir_path, strata_root_path, build_mtp,
-                                                         draft_vocab, auto_confirm)
-        if not mtp_rt_path:
-            print(color_text("MTP Runtime: not built (no --mtp; '--build-mtp' builds it)", TermColor.YELLOW))
-
-        try:
-            scaling, scale = resolve_rope(context_tokens, rope_scaling, rope_scale)
-        except ValueError as e:
-            print(color_text(f"Error: {e}", TermColor.RED))
-            return False, None
-
-        plan = MemoryEstimator.evaluate(
-            hw=hw,
-            model=model_info,
-            requested_context=context_tokens,
-            preferred_kv_quant=kv_quant,
-            kv_streaming=kv_streaming,
-        )
-
-        # --kv-resident: setup.py's rule unless given (0 = no KV streaming)
-        recommended_kv_resident = plan.kv_resident_tokens
-        chosen_kv_resident = kv_resident_tokens
-        if chosen_kv_resident is None and not auto_confirm and context_tokens >= KV_STREAM_MIN_CTX:
-            print(color_text("\n[i] KV streaming (--kv-resident):", TermColor.CYAN))
-            print(f"    - Target context: {context_tokens:,} tokens (KV quantization: {kv_quant}, "
-                  f"{plan.kv_bytes_per_token:,} bytes per token, {plan.kv_total_gb:.1f} GB in all)")
-            print(f"    - Streamed, the whole KV cache lives in RAM ({plan.kv_stream_ram_gb:.1f} GB) and "
-                  f"{KV_RESIDENT_TOKENS:,} positions per layer stay in VRAM; the VRAM it frees holds more experts")
-            print("      (setup.py: +6% at 128K, +23% at 262K with Q2_0). The engine keeps at least "
-                  f"{ENGINE_KV_RESIDENT_MIN:,}.")
-            rec_txt = f"{recommended_kv_resident}" if recommended_kv_resident else "0 (off)"
-            kv_in = safe_input(f"Enter 'kv-resident' [Recommended: {rec_txt}]: ", default=str(recommended_kv_resident))
+        is_qwen4 = model_info.family == QWEN4_FAMILY
+        gpu = hw.primary_gpu
+        backend = "hip" if gpu is not None and gpu["type"] == "AMD" else "cuda"
+        if is_qwen4:
             try:
-                chosen_kv_resident = max(0, int(kv_in.strip()))
-            except ValueError:
-                print(color_text("Non-numeric input, using recommended size.", TermColor.YELLOW))
-                chosen_kv_resident = recommended_kv_resident
-        if chosen_kv_resident is None:
-            chosen_kv_resident = recommended_kv_resident
-        if chosen_kv_resident and chosen_kv_resident >= context_tokens:
-            print(color_text(f"  [i] --kv-resident {chosen_kv_resident} holds the whole {context_tokens:,}-token "
-                             "context: no streaming, flag left out.", TermColor.CYAN))
-            chosen_kv_resident = 0
-        if 0 < chosen_kv_resident < ENGINE_KV_RESIDENT_MIN:
-            print(color_text(f"  [i] The engine raises --kv-resident {chosen_kv_resident} to its minimum "
-                             f"{ENGINE_KV_RESIDENT_MIN}.", TermColor.YELLOW))
-        plan.kv_resident_tokens = chosen_kv_resident
-
-        print(color_text("\n=== Strata Resource Consumption Estimation ===", TermColor.BOLD))
-        print(f"Requested context: {plan.requested_context:,} tokens")
-        print(f"KV cache: {plan.kv_quant}, {plan.kv_total_gb:.2f} GB for the whole context")
-        if plan.kv_resident_tokens:
-            print(f"KV streaming: on, {plan.kv_resident_tokens:,} positions per layer in VRAM, "
-                  f"{plan.kv_stream_ram_gb:.2f} GB in RAM")
+                qwen4 = StrataEnvironment.control_module(strata_root_path, "qwen4_family")
+                scaling, scale = resolve_rope(context_tokens, rope_scaling, rope_scale, model_info.max_context)
+            except (ImportError, ValueError) as e:
+                print(f"Error preparing Qwen4 configuration: {e}")
+                return False, None
         else:
-            print("KV streaming: off (the KV cache is in VRAM)")
-        print(f"Model in RAM (experts + ~{MODEL_RAM_BESIDE_EXPERTS_GB} GB): ~{plan.model_ram_gb:.1f} GB "
-              f"of {plan.ram_total_gb:.0f} GB")
-        print("VRAM: the engine sizes the expert cache to the free VRAM (--expert-cache auto), keeping "
-              f"{vram_reserve_mib if vram_reserve_mib is not None else ENGINE_VRAM_RESERVE_MIB} MiB free")
+            mtp_rt_path = ArtifactGenerator.ensure_model_mtp(m, data_dir_path, strata_root_path, build_mtp,
+                                                             draft_vocab, auto_confirm)
+            if not mtp_rt_path:
+                print(color_text("MTP Runtime: not built (no --mtp; '--build-mtp' builds it)", TermColor.YELLOW))
 
-        if plan.warning_messages:
-            print(color_text("\nMemory warnings:", TermColor.YELLOW))
-            for w in plan.warning_messages:
-                print(f"  [!] {w}")
-        for r in plan.recommendations:
-            print(f"  [i] {r}")
+            try:
+                scaling, scale = resolve_rope(context_tokens, rope_scaling, rope_scale)
+            except ValueError as e:
+                print(color_text(f"Error: {e}", TermColor.RED))
+                return False, None
 
-        if not plan.is_viable and low_ram == "off":
-            print(color_text("\n[!] Warning: Configuration exceeds estimated physical memory capacity.", TermColor.RED))
-            if not force:
-                if not auto_confirm:
-                    confirm = safe_input("Do you want to force generation anyway? (y/N): ", default="n").lower()
-                    if confirm not in ("y", "yes"):
-                        print("Operation cancelled to prevent Out-Of-Memory (OOM).")
+            plan = MemoryEstimator.evaluate(
+                hw=hw,
+                model=model_info,
+                requested_context=context_tokens,
+                preferred_kv_quant=kv_quant,
+                kv_streaming=kv_streaming,
+            )
+
+            # --kv-resident: setup.py's rule unless given (0 = no KV streaming)
+            recommended_kv_resident = plan.kv_resident_tokens
+            chosen_kv_resident = kv_resident_tokens
+            if chosen_kv_resident is None and not auto_confirm and context_tokens >= KV_STREAM_MIN_CTX:
+                print(color_text("\n[i] KV streaming (--kv-resident):", TermColor.CYAN))
+                print(f"    - Target context: {context_tokens:,} tokens (KV quantization: {kv_quant}, "
+                      f"{plan.kv_bytes_per_token:,} bytes per token, {plan.kv_total_gb:.1f} GB in all)")
+                print(f"    - Streamed, the whole KV cache lives in RAM ({plan.kv_stream_ram_gb:.1f} GB) and "
+                      f"{KV_RESIDENT_TOKENS:,} positions per layer stay in VRAM; the VRAM it frees holds more experts")
+                print("      (setup.py: +6% at 128K, +23% at 262K with Q2_0). The engine keeps at least "
+                      f"{ENGINE_KV_RESIDENT_MIN:,}.")
+                rec_txt = f"{recommended_kv_resident}" if recommended_kv_resident else "0 (off)"
+                kv_in = safe_input(f"Enter 'kv-resident' [Recommended: {rec_txt}]: ", default=str(recommended_kv_resident))
+                try:
+                    chosen_kv_resident = max(0, int(kv_in.strip()))
+                except ValueError:
+                    print(color_text("Non-numeric input, using recommended size.", TermColor.YELLOW))
+                    chosen_kv_resident = recommended_kv_resident
+            if chosen_kv_resident is None:
+                chosen_kv_resident = recommended_kv_resident
+            if chosen_kv_resident and chosen_kv_resident >= context_tokens:
+                print(color_text(f"  [i] --kv-resident {chosen_kv_resident} holds the whole {context_tokens:,}-token "
+                                 "context: no streaming, flag left out.", TermColor.CYAN))
+                chosen_kv_resident = 0
+            if 0 < chosen_kv_resident < ENGINE_KV_RESIDENT_MIN:
+                print(color_text(f"  [i] The engine raises --kv-resident {chosen_kv_resident} to its minimum "
+                                 f"{ENGINE_KV_RESIDENT_MIN}.", TermColor.YELLOW))
+            plan.kv_resident_tokens = chosen_kv_resident
+
+            print(color_text("\n=== Strata Resource Consumption Estimation ===", TermColor.BOLD))
+            print(f"Requested context: {plan.requested_context:,} tokens")
+            print(f"KV cache: {plan.kv_quant}, {plan.kv_total_gb:.2f} GB for the whole context")
+            if plan.kv_resident_tokens:
+                print(f"KV streaming: on, {plan.kv_resident_tokens:,} positions per layer in VRAM, "
+                      f"{plan.kv_stream_ram_gb:.2f} GB in RAM")
+            else:
+                print("KV streaming: off (the KV cache is in VRAM)")
+            print(f"Model in RAM (experts + ~{MODEL_RAM_BESIDE_EXPERTS_GB} GB): ~{plan.model_ram_gb:.1f} GB "
+                  f"of {plan.ram_total_gb:.0f} GB")
+            print("VRAM: the engine sizes the expert cache to the free VRAM (--expert-cache auto), keeping "
+                  f"{vram_reserve_mib if vram_reserve_mib is not None else ENGINE_VRAM_RESERVE_MIB} MiB free")
+
+            if plan.warning_messages:
+                print(color_text("\nMemory warnings:", TermColor.YELLOW))
+                for w in plan.warning_messages:
+                    print(f"  [!] {w}")
+            for r in plan.recommendations:
+                print(f"  [i] {r}")
+
+            if not plan.is_viable and low_ram == "off":
+                print(color_text("\n[!] Warning: Configuration exceeds estimated physical memory capacity.", TermColor.RED))
+                if not force:
+                    if not auto_confirm:
+                        confirm = safe_input("Do you want to force generation anyway? (y/N): ", default="n").lower()
+                        if confirm not in ("y", "yes"):
+                            print("Operation cancelled to prevent Out-Of-Memory (OOM).")
+                            return False, None
+                    else:
+                        print(color_text("Generation cancelled due to insufficient memory (use '--force' to bypass).", TermColor.RED))
                         return False, None
-                else:
-                    print(color_text("Generation cancelled due to insufficient memory (use '--force' to bypass).", TermColor.RED))
-                    return False, None
 
         # The pack: the model's own <artifacts>/<model>/packs (a ready-made pack: its linked copy there, else the
         # download's own pack/ folder)
@@ -2183,8 +2295,11 @@ class ConfigurationGenerator:
             pack_path = m.packs if (m.packs / "index.txt").exists() else model_info.ready["pack"]
         else:
             pack_path = m.packs
-            same, how = pack_matches(pack_path, model_info.native_shard) if pack_complete(pack_path) else \
-                (False, "missing or incomplete")
+            if is_qwen4:
+                same, how = m.qwen4_pack_current(model_info), "missing, incomplete or out of date"
+            else:
+                same, how = pack_matches(pack_path, model_info.native_shard) if pack_complete(pack_path) else \
+                    (False, "missing or incomplete")
             if not same:
                 print(color_text(f"\nCritical Error: this model's pack is not in {pack_path} ({how}).", TermColor.RED))
                 print("To generate the required artifacts for Strata, run:")
@@ -2253,47 +2368,76 @@ class ConfigurationGenerator:
         log_path = old_cfg.get("log") if old_cfg is not None and isinstance(old_cfg.get("log"), str) else \
             str(default_strata_dir / f"{target_json_path.stem.lower()}.log")
 
-        # Expert profile: the one whose header has this model's experts per layer
-        expert_profile, why_profile = StrataEnvironment.find_expert_profile(
-            strata_root_path, model_info.num_experts, model_info.is_coder)
-        if expert_profile is None:
-            print(color_text(f"\nCritical Error: no expert profile for this model ({why_profile}).", TermColor.RED))
-            return False, None
-
-        engine_exe = Path(strata_bin).expanduser().absolute() if strata_bin else \
-            StrataEnvironment.find_engine_binary(strata_root_path)
-        if engine_exe is None or not engine_exe.is_file():
-            print(color_text(f"\nCritical Error: the engine binary was not found ({engine_exe or 'engine/strata'}).",
-                             TermColor.RED))
-            return False, None
-        cuda_lib_dirs = StrataEnvironment.find_cuda_lib_dirs(strata_root_path)
-
-        # --- engine arguments, in setup.py step 7's order
-        if model_info.format == "READY_PACK":
-            r = model_info.ready
-            model_args = ["--pack", str(pack_path), "--native", str(r["dense"]), "--native-dense-gguf", str(r["dense"]),
-                          "--ple-gguf", str(r["ple"]), "--embd-gguf", str(r["embd"])]
+        if is_qwen4:
+            expert_profile = m.base / qwen4.GGUF_PROFILE_FILE
+            if profile_shape(expert_profile) != (40, 256):
+                qwen4.write_uniform_profile(expert_profile, backend=backend)
+            engine_exe = Path(strata_bin).expanduser().absolute() if strata_bin else qwen4.exe_reference(
+                qwen4.GGUF_BUILD, backend)
+            if strata_bin and not engine_exe.is_file():
+                print(f"Error: the Qwen4 engine binary was not found ({engine_exe}).")
+                return False, None
+            cuda_lib_dirs = StrataEnvironment.find_cuda_lib_dirs(strata_root_path) if strata_bin else []
+            mtp_rt_path = ArtifactGenerator.qwen4_mtp(model_info, m, strata_root_path, build_mtp)
+            if build_mtp and mtp_rt_path is None:
+                return False, None
+            if mtp_rt_path and (draft_vocab or not (mtp_rt_path / "draft_vocab.bin").exists()):
+                ArtifactGenerator.refresh_draft_vocab(mtp_rt_path, strata_root_path, draft_vocab or "cjk")
+            engine_args = qwen4.gguf_engine_args(
+                m.trunk, ple_path, pack=pack_path, profile=expert_profile, ctx=context_tokens, kv=kv_quant,
+                vram_gb=gpu["vram_total_mib"] / 1024 if gpu and kv_streaming != "off" else None,
+                ram_gb=hw.total_ram_bytes / 1024 ** 3, backend=backend,
+            )
+            if kv_resident_tokens is not None:
+                if "--kv-resident" in engine_args:
+                    i = engine_args.index("--kv-resident")
+                    del engine_args[i:i + 2]
+                if 0 < kv_resident_tokens < context_tokens:
+                    engine_args += ["--kv-resident", str(kv_resident_tokens)]
+            if scaling is not None:
+                engine_args += ["--rope-scaling", scaling, "--rope-scale", f"{scale:g}"]
         else:
-            # a file of more than 2 shards: the engine finds the PLE table's shard itself from shard 1 (setup.py)
-            model_args = ["--pack", str(pack_path.absolute()), "--native", str(native_path.absolute()),
-                          *(["--ple-gguf", str(ple_path.absolute())] if len(model_info.gguf_shards) <= 2 else [])]
-        engine_args: List[str] = [
-            *model_args,
-            "--expert-profile", str(expert_profile),
-            "--expert-cache", "auto",
-            "--prefill", DEFAULT_PREFILL_CHUNK,
-            "--spec", DEFAULT_SPEC_DRAFTS,
-            "--spec-min-p", DEFAULT_SPEC_MIN_P,
-        ]
-        if mtp_rt_path:
-            engine_args += ["--mtp", str(mtp_rt_path)]
-        engine_args += ["--max-context", str(plan.allocated_context)]
-        if scaling is not None:
-            engine_args += ["--rope-scaling", scaling, "--rope-scale", f"{scale:g}"]
-            print(color_text(f" - RoPE scaling: {scaling} (factor: {scale:g}) [OK]", TermColor.CYAN))
-        engine_args += ["--kv", plan.kv_quant]
-        if plan.kv_resident_tokens:
-            engine_args += ["--kv-resident", str(plan.kv_resident_tokens)]
+            # Expert profile: the one whose header has this model's experts per layer
+            expert_profile, why_profile = StrataEnvironment.find_expert_profile(
+                strata_root_path, model_info.num_experts, model_info.is_coder)
+            if expert_profile is None:
+                print(color_text(f"\nCritical Error: no expert profile for this model ({why_profile}).", TermColor.RED))
+                return False, None
+
+            engine_exe = Path(strata_bin).expanduser().absolute() if strata_bin else \
+                StrataEnvironment.find_engine_binary(strata_root_path)
+            if engine_exe is None or not engine_exe.is_file():
+                print(color_text(f"\nCritical Error: the engine binary was not found ({engine_exe or 'engine/strata'}).",
+                                 TermColor.RED))
+                return False, None
+            cuda_lib_dirs = StrataEnvironment.find_cuda_lib_dirs(strata_root_path)
+
+            # --- engine arguments, in setup.py step 7's order
+            if model_info.format == "READY_PACK":
+                r = model_info.ready
+                model_args = ["--pack", str(pack_path), "--native", str(r["dense"]), "--native-dense-gguf", str(r["dense"]),
+                              "--ple-gguf", str(r["ple"]), "--embd-gguf", str(r["embd"])]
+            else:
+                # a file of more than 2 shards: the engine finds the PLE table's shard itself from shard 1 (setup.py)
+                model_args = ["--pack", str(pack_path.absolute()), "--native", str(native_path.absolute()),
+                              *(["--ple-gguf", str(ple_path.absolute())] if len(model_info.gguf_shards) <= 2 else [])]
+            engine_args: List[str] = [
+                *model_args,
+                "--expert-profile", str(expert_profile),
+                "--expert-cache", "auto",
+                "--prefill", DEFAULT_PREFILL_CHUNK,
+                "--spec", DEFAULT_SPEC_DRAFTS,
+                "--spec-min-p", DEFAULT_SPEC_MIN_P,
+            ]
+            if mtp_rt_path:
+                engine_args += ["--mtp", str(mtp_rt_path)]
+            engine_args += ["--max-context", str(plan.allocated_context)]
+            if scaling is not None:
+                engine_args += ["--rope-scaling", scaling, "--rope-scale", f"{scale:g}"]
+                print(color_text(f" - RoPE scaling: {scaling} (factor: {scale:g}) [OK]", TermColor.CYAN))
+            engine_args += ["--kv", plan.kv_quant]
+            if plan.kv_resident_tokens:
+                engine_args += ["--kv-resident", str(plan.kv_resident_tokens)]
 
         # The low-RAM mode (setup.py): the experts from the pack's experts.bin, copied into RAM or mapped
         if low_ram != "off" and model_info.format != "READY_PACK":
@@ -2302,12 +2446,14 @@ class ConfigurationGenerator:
                                  f"{pack_path} has not ('--convert-model --experts-bin' writes it).", TermColor.RED))
                 return False, None
             engine_args.append("--resident-experts" if low_ram == "resident" else "--mmap-experts")
-        if plan.unsloth_budget_gib is not None and low_ram == "off":
+        if not is_qwen4 and plan.unsloth_budget_gib is not None and low_ram == "off":
             engine_args += ["--resident-budget-gib", str(plan.unsloth_budget_gib)]
 
         # Images: the engine's --vision and the server's "vision" section (setup.py); there is no --mmproj option
         vision_section = None
         vision_mode = {"on": "gpu", "auto": "gpu"}.get(vision, vision)
+        if is_qwen4 and vision_mode == "gpu":
+            vision_mode = "cpu"
         vexe = StrataEnvironment.find_engine_binary(strata_root_path, "strata-vision")
         if vision_mode in ("gpu", "cpu"):
             why_not = None
@@ -2322,9 +2468,11 @@ class ConfigurationGenerator:
                     return False, None
                 print(f" - Vision: off ({why_not})")
             else:
-                engine_args += ["--vision", "--vram-reserve-mib", str(VISION_GPU_RESERVE_MIB)]
+                engine_args.append("--vision")
+                if not is_qwen4:
+                    engine_args += ["--vram-reserve-mib", str(VISION_GPU_RESERVE_MIB)]
                 vision_section = {"exe": str(vexe), "mmproj": str(model_info.mmproj_file),
-                                  "model": str(native_path), "gpu": vision_mode == "gpu",
+                                  "model": str(m.trunk if is_qwen4 else native_path), "gpu": vision_mode == "gpu",
                                   "max_tokens": VISION_MAX_TOKENS[vision_mode]}
                 if vision_mode == "cpu":
                     vision_section["threads"] = max(1, (os.cpu_count() or 8) // 2)
@@ -2338,7 +2486,7 @@ class ConfigurationGenerator:
             else:
                 engine_args += ["--vram-reserve-mib", str(vram_reserve_mib)]
 
-        if adapt_async:
+        if adapt_async and not is_qwen4:
             engine_args += ["--adapt-async", "1"]
 
         # Complete config structure compatible with serve/server.py
@@ -2353,12 +2501,20 @@ class ConfigurationGenerator:
             "lib_dirs": cuda_lib_dirs,
             "port": port,
         }
-        gpu = hw.primary_gpu
         if gpu is not None:
             config_data["gpu"] = gpu["index"]
             config_data["gpus_asked"] = True
         env: Dict[str, str] = {}
-        if model_info.family == "unsloth":            # setup.py unsloth_default_env
+        if is_qwen4:
+            config_data.update({"arch": qwen4.ARCH, "drafting": "off"})
+            qwen4_build = qwen4.build_of_gguf_file(native_path)
+            env = qwen4.gguf_run_env(qwen4_build)
+            if mtp_rt_path:
+                qwen4_fit = StrataEnvironment.control_module(strata_root_path, "qwen4_fit")
+                config_data[qwen4.MTP_CONFIG_KEY] = str(mtp_rt_path)
+                config_data[qwen4.MTP_MODE_KEY] = "on" if build_mtp else "auto"
+                config_data[qwen4.MTP_SPEC_CONFIG_KEY] = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))
+        elif model_info.family == "unsloth":         # setup.py unsloth_default_env
             stem = gguf_base_name(native_path).upper()
             if "UD-Q5_K_XL" in stem or "UD-Q6_K_XL" in stem:
                 env["STRATA_MMQ_KQ"] = "1"
@@ -2378,14 +2534,20 @@ class ConfigurationGenerator:
             config_data["reasoning_budget_tokens"] = int(reasoning_budget)
 
         # Calibration measured for this PC and model (setup.py), else the hybrid-CPU pool-worker rule
-        cal_date = apply_calibration(config_data, strata_root_path)
-        if cal_date:
-            print(color_text(f" - The settings tuned for this PC earlier are used ({cal_date})", TermColor.GREEN))
-        else:
-            config_data["args"], why_workers = recommend_pool_workers(config_data["args"], strata_root_path)
-            print(f" - CPU expert workers (--pool-workers): {why_workers}")
+        if not is_qwen4:
+            cal_date = apply_calibration(config_data, strata_root_path)
+            if cal_date:
+                print(color_text(f" - The settings tuned for this PC earlier are used ({cal_date})", TermColor.GREEN))
+            else:
+                config_data["args"], why_workers = recommend_pool_workers(config_data["args"], strata_root_path)
+                print(f" - CPU expert workers (--pool-workers): {why_workers}")
 
-        problems = engine_flag_problems(engine_exe, config_data["args"])
+        try:
+            check_exe = StrataEnvironment.config_engine_path(strata_root_path, config_data)
+        except (ImportError, RuntimeError, ValueError, OSError) as e:
+            print(f" - Engine component unavailable for launch: {e}")
+            check_exe = None
+        problems = engine_flag_problems(check_exe, config_data["args"]) if check_exe else []
         if problems:
             print(color_text(f"\nCritical Error: the engine {engine_exe} does not know {', '.join(problems)} "
                              "(it would stop with 'unknown argument').", TermColor.RED))
@@ -2404,6 +2566,9 @@ class ConfigurationGenerator:
                     if k not in config_data:
                         config_data[k] = v
                         kept.append(k)
+        if is_qwen4 and not mtp_rt_path:
+            for key in (qwen4.MTP_CONFIG_KEY, qwen4.MTP_MODE_KEY, qwen4.MTP_SPEC_CONFIG_KEY):
+                config_data.pop(key, None)
 
         json_output = json.dumps(config_data, indent=2)
         print(color_text("\n=== JSON Configuration for serve/server.py ===", TermColor.BOLD))
@@ -2555,7 +2720,11 @@ class ServerValidator:
         print("[1/2] Verifying existence of paths and artifacts in JSON:")
         args = cfg.get("args", [])
         val = lambda k: args[args.index(k) + 1] if k in args and args.index(k) + 1 < len(args) else None   # noqa: E731
-        exe = Path(cfg["exe"]) if os.path.isabs(cfg["exe"]) else Path(cfg.get("cwd") or ".") / cfg["exe"]
+        try:
+            exe = StrataEnvironment.config_engine_path(strata_root, cfg)
+        except (ImportError, RuntimeError, ValueError, OSError) as e:
+            print(f"Error resolving the configured engine: {e}")
+            return False
         ok_or(f"Engine ({exe})", exe.is_file(), "[DOES NOT EXIST]")
         if exe.is_file():
             unknown = engine_flag_problems(exe, args)
@@ -2574,7 +2743,10 @@ class ServerValidator:
         native = Path(val("--native")) if val("--native") else None
         if native:
             ok_or(f"Primary Shard (--native) {native.name}", native.exists(), "[DOES NOT EXIST]")
-            if pack and native.exists() and "--native-dense-gguf" not in args:
+            if pack and cfg.get("arch") == "qwen4exp_q4_lite":
+                ok_or("Pack built from the Qwen4 trunk", read_pack_header(pack)[0] == native.name,
+                      "[TRUNK DOES NOT MATCH THE PACK]")
+            elif pack and native.exists() and "--native-dense-gguf" not in args:
                 same, how = pack_matches(pack, native)
                 ok_or("Pack built from this --native", same, f"[NO: {how}]")
                 shards, missing = expand_shards(native)
@@ -2582,8 +2754,12 @@ class ServerValidator:
         else:
             ok_or("Primary Shard (--native)", False, "[MISSING FROM ARGS - FATAL]")
         if native and native.exists():
-            files = expand_shards(native)[0] if "--native-dense-gguf" not in args else \
-                [Path(v) for k, v in zip(args, args[1:]) if k in ("--native", "--ple-gguf", "--embd-gguf")]
+            record = read_pack_source(pack) if pack and cfg.get("arch") == "qwen4exp_q4_lite" else None
+            if record and record.get("shards"):
+                files = [Path(shard) for shard in record["shards"]]
+            else:
+                files = expand_shards(native)[0] if "--native-dense-gguf" not in args else \
+                    [Path(v) for k, v in zip(args, args[1:]) if k in ("--native", "--ple-gguf", "--embd-gguf")]
             unmarked = [f.name for f in files if not done_mark(f).exists()]
             ok_or("Finish marks (.done) of the model files", not unmarked,
                   f"[none for {', '.join(unmarked)}: '--convert-model' writes them]", is_fatal=False)
@@ -2611,10 +2787,13 @@ class ServerValidator:
                     ok_or(f"Profile experts per layer ({shape[1]}) = model's ({ne})", shape[1] == int(ne),
                           "[MISMATCH: use the profile of this model's expert count]")
 
-        mtp = Path(val("--mtp")) if val("--mtp") else None
+        qwen4_mtp = cfg.get("qwen4_mtp")
+        mtp_value = qwen4_mtp or val("--mtp")
+        mtp = Path(mtp_value) if mtp_value else None
         if mtp:
-            ok_or(f"MTP Runtime ({mtp})", (mtp / "experts.bin").exists() and (mtp / "dense.bin").exists(),
-                  "[MISSING experts.bin / dense.bin]")
+            required = QWEN4_MTP_FILES if qwen4_mtp else ("experts.bin", "dense.bin")
+            ok_or(f"MTP Runtime ({mtp})", all((mtp / name).is_file() for name in required),
+                  f"[EXPECTED {', '.join(required)}]")
             ok_or("MTP draft vocabulary (draft_vocab.bin)", (mtp / "draft_vocab.bin").exists(),
                   "[MISSING: the draft head runs without its subset]", is_fatal=False)
         else:
@@ -2661,6 +2840,10 @@ class ServerValidator:
         if lazy:
             cmd.append("--lazy")
         wait_s = timeout_s if lazy else load_timeout_s
+        probe = urllib.request.Request(f"http://127.0.0.1:{test_port}/v1/models")
+        api_key = os.environ.get("STRATA_API_KEY", "").strip()
+        if api_key:
+            probe.add_unredirected_header("Authorization", "Bearer " + api_key)
 
         proc = None
         try:
@@ -2678,7 +2861,7 @@ class ServerValidator:
                         print("".join(Path(log).read_text(encoding="utf-8", errors="replace").splitlines(True)[-25:]))
                     return False
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{test_port}/v1/models", timeout=1.0) as resp:
+                    with urllib.request.urlopen(probe, timeout=1.0) as resp:
                         if resp.status == 200:
                             data = json.loads(resp.read().decode("utf-8"))
                             models = [m.get("id") for m in data.get("data", [])]
